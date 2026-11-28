@@ -245,46 +245,64 @@ class DiskReclamationService:
         outside_pids = sorted(holder_set - restart_set)
         observed_all_planned = bool(holder_set) and not outside_pids
         allocation_consistent = bool(file_record.get("allocation_consistent", True))
+        allocation_known = bool(file_record.get("allocation_known", True))
+        allocated_bytes = file_record.get("allocated_bytes")
+        allocated_blocks = file_record.get("allocated_blocks_512")
+        nlink = file_record.get("nlink")
+        nlink_verified = nlink is not None
+        holders = file_record.get("holders", [])
+        mapping_only_pids = [holder["pid"] for holder in holders if not holder.get("has_open_fd")]
 
         not_counted_reasons: list[str] = []
         if outside_pids:
             not_counted_reasons.append("has_holders_outside_restart_list")
-        if file_record.get("nlink", 0) > 0:
+        if nlink is not None and nlink > 0:
             not_counted_reasons.append("remaining_directory_link")
+        if not nlink_verified:
+            not_counted_reasons.append("nlink_unverified")
         if not allocation_consistent:
             not_counted_reasons.append("allocation_changed_during_scan")
+        if not allocation_known:
+            not_counted_reasons.append("allocation_unverifiable")
         if not scan_complete:
             not_counted_reasons.append("holder_enumeration_incomplete")
 
         releasable = (
             scan_complete
             and allocation_consistent
+            and allocation_known
             and observed_all_planned
-            and file_record.get("nlink", 0) == 0
+            and nlink == 0
         )
 
         assessed = dict(file_record)
         assessed.update(
             {
-                "bytes": file_record["allocated_bytes"],
-                "blocks": file_record["allocated_blocks_512"],
-                "size_bytes": file_record["allocated_bytes"],
-                "reclaim_bytes": file_record["allocated_bytes"] if releasable else 0,
-                "allocated_disk_bytes": file_record["allocated_bytes"],
-                "allocated_disk_blocks_512": file_record["allocated_blocks_512"],
+                "bytes": allocated_bytes,
+                "blocks": allocated_blocks,
+                "size_bytes": allocated_bytes,
+                "reclaim_bytes": allocated_bytes if releasable else 0,
+                "allocated_disk_bytes": allocated_bytes,
+                "allocated_disk_blocks_512": allocated_blocks,
+                "allocation_known": allocation_known,
                 "holder_count": len(holder_pids),
                 "all_holders_in_restart_list": observed_all_planned,
                 "all_holders_confirmed": scan_complete,
                 "outside_restart_pids": outside_pids,
                 "outside_holders": [
-                    holder for holder in file_record.get("holders", []) if holder["pid"] in outside_pids
+                    holder for holder in holders if holder["pid"] in outside_pids
                 ],
+                "mapping_only_holder_pids": mapping_only_pids,
+                "has_mapping_only_holders": bool(mapping_only_pids),
+                "has_open_fd_holders": any(holder.get("has_open_fd") for holder in holders),
                 "releasable_if_listed_pids_restart": releasable,
                 "counted_in_estimate": releasable,
                 "not_counted_reasons": not_counted_reasons,
-                "reclaimable_bytes_if_all_holders_restart": file_record["allocated_bytes"]
-                if observed_all_planned and allocation_consistent
-                else 0,
+                "reclaimable_bytes_if_all_holders_restart": (
+                    allocated_bytes
+                    if observed_all_planned and allocation_consistent and allocation_known
+                    else 0 if allocation_known else None
+                ),
             }
         )
         return assessed
@@ -311,6 +329,18 @@ class DiskReclamationService:
                         "pid": holder["pid"],
                         "fd_count": len(holder.get("fds", [])),
                         "fds": [item["fd"] for item in holder.get("fds", [])],
+                        "mapping_count": len(holder.get("mappings", [])),
+                        "mapped_ranges": [
+                            {
+                                "start": item["start"],
+                                "end": item["end"],
+                                "length_bytes": item.get("length_bytes"),
+                            }
+                            for item in holder.get("mappings", [])
+                        ],
+                        "has_open_fd": bool(holder.get("has_open_fd")),
+                        "has_mapping": bool(holder.get("has_mapping")),
+                        "mapping_only": bool(holder.get("has_mapping")) and not holder.get("has_open_fd"),
                         "comm": holder.get("comm"),
                         "start_time_ticks": holder.get("start_time_ticks"),
                     }
@@ -318,8 +348,59 @@ class DiskReclamationService:
 
         complete = bool(scan["complete"])
         releasable_files = [item for item in assessed_files if item["counted_in_estimate"]]
-        total_bytes = sum(item["allocated_bytes"] for item in releasable_files) if complete else None
-        total_blocks = sum(item["allocated_blocks_512"] for item in releasable_files) if complete else None
+        # A file whose allocation cannot be verified (a pure memory mapping with
+        # no /proc/<pid>/map_files access) would otherwise contribute to the
+        # total, so the total must be null.  Such a file is still listed; it is
+        # simply not counted, and the reason says why.
+        unverifiable_counted_files = [
+            item
+            for item in assessed_files
+            if not item.get("allocation_known")
+            and item.get("all_holders_in_restart_list")
+            and not item.get("outside_restart_pids")
+        ]
+        estimate_grounded = complete and not unverifiable_counted_files
+        total_bytes = (
+            sum(item["allocated_bytes"] for item in releasable_files)
+            if estimate_grounded
+            else None
+        )
+        total_blocks = (
+            sum(item["allocated_blocks_512"] for item in releasable_files)
+            if estimate_grounded
+            else None
+        )
+        for item in unverifiable_counted_files:
+            item["counted_in_estimate"] = False
+            if "allocation_unverifiable" not in item["not_counted_reasons"]:
+                item["not_counted_reasons"].append("allocation_unverifiable")
+        unverifiable_allocation_files = [
+            {
+                "file_key": item["file_key"],
+                "display_path": item["display_path"],
+                "holder_pids": item["holder_pids"],
+                "counted_in_estimate": item["counted_in_estimate"],
+                "affects_estimate": item in unverifiable_counted_files,
+                "reason": "allocation_unverifiable",
+                "message": (
+                    "该文件当前仅有内存映射引用，无法从 /proc/<pid>/maps 读出大小/分配块，"
+                    "且 /proc/<pid>/map_files 不可访问，无法核实 st_blocks；"
+                    + (
+                        "全部持有者所在进程均需重启后才可能释放，因此本次预计释放量返回空值。"
+                        if item in unverifiable_counted_files
+                        else "由于仍有名单外持有者，该文件本就不计入预计释放量。"
+                    )
+                ),
+                "details": item.get("allocation_unverifiable_reasons", []),
+            }
+            for item in assessed_files
+            if not item.get("allocation_known")
+        ]
+        estimate_unavailable_reason: str | None = None
+        if not complete:
+            estimate_unavailable_reason = "holder_enumeration_incomplete"
+        elif unverifiable_counted_files:
+            estimate_unavailable_reason = "allocation_unverifiable"
 
         return {
             "files": assessed_files,
@@ -333,10 +414,16 @@ class DiskReclamationService:
             "estimated_disk_blocks_512": total_blocks,
             "estimated_release_bytes": total_bytes,
             "release_bytes": total_bytes,
+            "estimate_grounded": estimate_grounded,
+            "estimate_unavailable_reason": estimate_unavailable_reason,
             "releasable_file_count": len(releasable_files),
             "deleted_regular_file_count": len(scan.get("files", [])),
             "deleted_log_count": sum(1 for item in scan.get("files", []) if item.get("log_like")),
             "selected_file_count": len(assessed_files),
+            "mapping_only_file_count": sum(
+                1 for item in assessed_files if item.get("has_mapping_only_holders")
+            ),
+            "unverifiable_allocation_files": unverifiable_allocation_files,
             "scan_completeness": {
                 "complete": complete,
                 "scanned_pid_count": scan.get("pid_count"),
@@ -355,7 +442,12 @@ class DiskReclamationService:
         targets = self._target_identities(pids)
         scan = scan_deleted_regular_files(mountpoint, self.proc_root, only_logs=False)
         view = self._build_view(scan, pids, log_only=log_only)
-        complete = bool(scan["complete"]) and all(t.get("start_time_ticks") is not None for t in targets)
+        allocation_unknown = view.get("estimate_unavailable_reason") == "allocation_unverifiable"
+        complete = (
+            bool(scan["complete"])
+            and bool(view.get("estimate_grounded"))
+            and all(t.get("start_time_ticks") is not None for t in targets)
+        )
         now = iso_now()
         assessment_id = "asmt_" + uuid.uuid4().hex[:16]
 
@@ -369,7 +461,13 @@ class DiskReclamationService:
         else:
             status = "unable_to_confirm"
             valid = None
-            message = "无法确认全部持有者或磁盘块占用，因此不给出来源可靠的预计释放量；请检查 scan_completeness.errors。"
+            if allocation_unknown:
+                message = (
+                    "无法确认磁盘块占用：部分文件的持有者仅有内存映射引用，无法核实其分配块数，"
+                    "因此本次预计释放量返回空值；请检查 unverifiable_allocation_files 与 scan_completeness.errors。"
+                )
+            else:
+                message = "无法确认全部持有者或磁盘块占用，因此不给出来源可靠的预计释放量；请检查 scan_completeness.errors。"
 
         record: dict[str, Any] = {
             "id": assessment_id,
@@ -378,6 +476,7 @@ class DiskReclamationService:
             "result": status,
             "confirmation_status": "confirmed" if complete else "incomplete",
             "all_holders_found": bool(scan["complete"]),
+            "allocation_verified": not allocation_unknown,
             "can_confirm": complete,
             "confirmable": complete,
             "valid": valid,
@@ -403,9 +502,18 @@ class DiskReclamationService:
                 "display_path": file_record["display_path"],
                 "allocated_bytes": file_record["allocated_bytes"],
                 "allocated_blocks_512": file_record["allocated_blocks_512"],
+                "allocation_known": bool(file_record.get("allocation_known", True)),
                 "logical_size_bytes": file_record["logical_size_bytes"],
                 "nlink": file_record["nlink"],
                 "holder_identities": file_record["holder_identities"],
+                "open_fd_holder_pids": [
+                    holder["pid"] for holder in file_record.get("holders", []) if holder.get("has_open_fd")
+                ],
+                "mapping_only_holder_pids": [
+                    holder["pid"]
+                    for holder in file_record.get("holders", [])
+                    if holder.get("has_mapping") and not holder.get("has_open_fd")
+                ],
             }
             for file_record in view["files"]
         }
@@ -584,8 +692,13 @@ class DiskReclamationService:
                         }
                     )
 
-        # 2) Rescan all holders and allocations.
-        scan = scan_deleted_regular_files(snapshot["mountpoint"], root, only_logs=False)
+        # 2) Rescan all holders and allocations.  The original device:inode
+        # keys stay in scope so a file whose last FD was closed but which is
+        # still mapped by a process remains visible instead of looking gone.
+        tracked_keys = set(snapshot.get("files", {}))
+        scan = scan_deleted_regular_files(
+            snapshot["mountpoint"], root, only_logs=False, tracked_keys=tracked_keys
+        )
         current_view = self._build_view(scan, pids, log_only=log_only)
         current_files = {item["file_key"]: item for item in current_view["files"]}
         old_files: dict[str, dict[str, Any]] = snapshot["files"]
@@ -604,7 +717,7 @@ class DiskReclamationService:
                             "severity": "invalid",
                             "file_key": key,
                             "display_path": path,
-                            "message": f"相关文件 {path} 已无打开的持有者（FD 关闭或进程退出），原估计失效。",
+                            "message": f"相关文件 {path} 已无打开的 FD 且无内存映射，原估计失效。",
                             "observed_at": now,
                         }
                     )
@@ -619,7 +732,30 @@ class DiskReclamationService:
                     )
                 continue
 
-            if old_file.get("allocated_blocks_512") != new_file.get("allocated_blocks_512"):
+            new_allocation_known = bool(new_file.get("allocation_known", True))
+            old_allocation_known = bool(old_file.get("allocation_known", True))
+            if not new_allocation_known and old_allocation_known:
+                # A deleted file now referenced only by a memory mapping can no
+                # longer be sized from st_blocks in this scan.  Do not claim it
+                # vanished (it is still listed) and do not guess its allocation.
+                verification_errors.append(
+                    {
+                        "code": "allocation_unverifiable",
+                        "file_key": key,
+                        "display_path": path,
+                        "pid": (new_file.get("holder_pids") or [None])[0],
+                        "message": (
+                            f"文件 {path} 当前仅有内存映射引用，且无法读取其分配块数，"
+                            "不能核实原估计是否仍有效，也不能给出来源可靠的当前释放量。"
+                        ),
+                        "details": new_file.get("allocation_unverifiable_reasons", []),
+                    }
+                )
+            elif (
+                old_allocation_known
+                and new_allocation_known
+                and old_file.get("allocated_blocks_512") != new_file.get("allocated_blocks_512")
+            ):
                 reasons.append(
                     {
                         "code": "allocation_changed",
@@ -636,7 +772,17 @@ class DiskReclamationService:
                         "observed_at": now,
                     }
                 )
-            elif old_file.get("logical_size_bytes") != new_file.get("logical_size_bytes"):
+            # Only compare values that were actually observed in this pass;
+            # a null on either side means "not readable", not "changed".
+            old_size = old_file.get("logical_size_bytes")
+            new_size = new_file.get("logical_size_bytes")
+            if (
+                old_allocation_known
+                and new_allocation_known
+                and old_size is not None
+                and new_size is not None
+                and old_size != new_size
+            ):
                 reasons.append(
                     {
                         "code": "logical_size_changed",
@@ -678,7 +824,7 @@ class DiskReclamationService:
                                 "file_key": key,
                                 "display_path": path,
                                 "pid": pid,
-                                "message": f"文件 {path} 的持有者 PID {pid} 已关闭该文件或退出，持有者集合发生变化，原估计失效。",
+                                "message": f"文件 {path} 的持有者 PID {pid} 已关闭该文件（FD 与内存映射均无）或退出，持有者集合发生变化，原估计失效。",
                                 "observed_at": now,
                             }
                         )
@@ -735,6 +881,9 @@ class DiskReclamationService:
         confirmable = bool(scan["complete"]) and not verification_errors
         invalid = bool(reasons)
         original_was_unable = record.get("estimate_status") == "unable_to_confirm"
+        denominator_dropped = any(
+            error.get("code") == "allocation_unverifiable" for error in verification_errors
+        )
 
         if invalid:
             status = "stale"
@@ -749,7 +898,13 @@ class DiskReclamationService:
         elif not confirmable:
             status = "unable_to_confirm"
             valid = None
-            message = "无法确认全部持有者或进程身份，因此本次复查不能确认原估计仍有效。"
+            if denominator_dropped:
+                message = (
+                    "无法确认：原相关文件当前仅剩内存映射引用，无法核实其分配块数，"
+                    "因此当前释放量返回空值并保留原估计；原估计未被证实失效。"
+                )
+            else:
+                message = "无法确认全部持有者或进程身份，因此本次复查不能确认原估计仍有效。"
         elif original_was_unable:
             status = "unable_to_confirm"
             valid = None
@@ -774,6 +929,8 @@ class DiskReclamationService:
             }.get(status, status),
             "confirmation_status": "confirmed" if confirmable else "incomplete",
             "all_holders_found": bool(scan["complete"]),
+            "estimate_grounded": current_view["estimate_grounded"],
+            "estimate_unavailable_reason": current_view["estimate_unavailable_reason"],
             "can_confirm": confirmable,
             "valid": valid,
             "is_valid": valid,
@@ -791,6 +948,9 @@ class DiskReclamationService:
             "current_estimate": {
                 "estimated_reclaim_bytes": current_view["estimated_reclaim_bytes"],
                 "estimated_reclaim_blocks_512": current_view["estimated_reclaim_blocks_512"],
+                "estimate_grounded": current_view["estimate_grounded"],
+                "estimate_unavailable_reason": current_view["estimate_unavailable_reason"],
+                "unverifiable_allocation_files": current_view["unverifiable_allocation_files"],
                 "releasable_file_count": current_view["releasable_file_count"],
                 "outside_holders": current_view["outside_holders"],
                 "files": current_view["files"],
@@ -798,15 +958,17 @@ class DiskReclamationService:
         }
 
         with self._lock:
-            if invalid and record["status"] != "stale":
+            if invalid:
+                if record["status"] != "stale":
+                    record["invalidated_at"] = now
+                    record["invalidation_reasons"] = reasons
                 record["status"] = "stale"
                 record["valid"] = False
-                record["invalidated_at"] = now
-                record["invalidation_reasons"] = reasons
-            elif invalid:
-                record["status"] = "stale"
+            elif record["status"] == "stale":
+                # An invalidation is final; a later partial view cannot undo it.
                 record["valid"] = False
-            elif record["status"] != "stale":
+            else:
+                # unable_to_confirm / active are re-derived on each check.
                 record["status"] = status
                 record["valid"] = valid
 
@@ -857,6 +1019,14 @@ class DiskReclamationService:
             or os.path.basename(file_record["display_path"]) == os.path.basename(log_path)
         ]
         holder_pids = sorted({pid for file_record in matches for pid in file_record["holder_pids"]})
+        mapping_only_pids = sorted(
+            {
+                holder["pid"]
+                for file_record in matches
+                for holder in file_record.get("holders", [])
+                if holder.get("has_mapping") and not holder.get("has_open_fd")
+            }
+        )
 
         env_pids: list[int] = []
         for env_name in ("DEMO_HOLDER_1_PID", "DEMO_HOLDER_2_PID"):
@@ -874,6 +1044,7 @@ class DiskReclamationService:
             "configured_holder_pids_from_environment": env_pids,
             "holder_pids_found_via_proc": holder_pids,
             "holder_pids": holder_pids or env_pids,
+            "mapping_only_holder_pids": mapping_only_pids,
             "deleted_files": matches,
             "scan_complete": scan["complete"],
             "scan_errors": scan["errors"],

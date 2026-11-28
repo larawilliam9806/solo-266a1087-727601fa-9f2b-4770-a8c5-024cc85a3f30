@@ -1,17 +1,19 @@
 # Linux 已删日志磁盘回收评估 API
 
-日志文件被 `rm` 后，只要还有进程持有它的 FD，内核就不会释放对应数据块。本服务通过只读扫描容器内的 `/proc/<pid>/fd`，评估值班员重启指定 PID 后能够回收多少磁盘空间。
+日志文件被 `rm` 后，只要还有进程持有它的 FD **或内存映射（mmap）**，内核就不会释放对应数据块。本服务通过只读扫描容器内的 `/proc/<pid>/fd` 与 `/proc/<pid>/maps`，评估值班员重启指定 PID 后能够回收多少磁盘空间。
 
 - FastAPI + Uvicorn
 - `docker compose up --build -d` 一键启动
 - 同一容器内启动两个共用同一个“已删除日志”的演示进程
 - 不发送信号、不停止进程；评估和复查均为只读 `/proc` 操作
 - 按 `st_blocks × 512` 计算实际已分配磁盘块，不使用可能稀疏的逻辑大小
-- 以 `(st_dev, st_ino)` 去重，同一文件即使有多个进程、多个 FD 也只计一次
-- 只有全部持有者都在拟重启 PID 名单中，文件才计入预计释放量
-- 名单外持有者会在文件和顶层 `outside_holders` 中列出
+- 以 `(st_dev, st_ino)` 归并文件；同一进程即使有多个 FD、多个映射也只算一名持有者
+- 新评估从打开的 FD 发现日志；复查还会追踪原评估里的文件，即使 FD 已全部关闭
+- 只有全部持有者（含仅剩映射的进程）都在拟重启 PID 名单中，文件才计入预计释放量
+- 名单外持有者会在文件、顶层 `outside_holders` 中列出，即使它只剩内存映射
+- 仅关闭 FD、但持有者身份/文件大小/分配块都没变时，原估计不会失效；原文件只剩映射时仍列出查到的持有者
 - 复查时检测目标 PID 退出、PID 复用、持有者变化、分配块/占用量变化，并把原评估标记为 `stale`
-- 无法完整枚举持有者或进程身份时返回 `status="unable_to_confirm"` / `confirmable=false` / `unable_to_confirm=true`，消息包含“无法确认”
+- 无法完整枚举持有者、无法读取映射或无法核实分配块时返回 `status="unable_to_confirm"` / `confirmable=false`，当前释放量返回空值并说明原因，消息包含“无法确认”
 
 ## 快速开始
 
@@ -72,6 +74,11 @@ curl -sS 'http://127.0.0.1:8000/evaluate?mountpoint=/var/log/demo&restart_pids=1
       "allocated_bytes": 67108864,
       "allocated_blocks_512": 131072,
       "holder_pids": [12, 13],
+      "holders": [
+        {"pid": 12, "fd_count": 1, "mapping_count": 0, "has_open_fd": true, "has_mapping": false, "mapping_only": false},
+        {"pid": 13, "fd_count": 0, "mapping_count": 1, "has_open_fd": false, "has_mapping": true, "mapping_only": true}
+      ],
+      "mapping_only_holder_pids": [13],
       "all_holders_in_restart_list": true,
       "outside_restart_pids": [],
       "counted_in_estimate": true
@@ -79,6 +86,8 @@ curl -sS 'http://127.0.0.1:8000/evaluate?mountpoint=/var/log/demo&restart_pids=1
   ]
 }
 ```
+
+持有者条件是“有打开的 FD **或** 有内存映射”。FD 与映射都按 `(st_dev, st_ino)` 归并到同一文件；同一进程的多条 FD/映射只产生一个持有者条目。
 
 ### 只计划重启其中一个进程
 
@@ -118,8 +127,22 @@ curl -sS -X POST \
 | `holder_pid_reused` | 持有者 PID 被不同启动时刻的进程复用 |
 | `allocation_changed` | `st_blocks` / 实际分配磁盘块发生变化 |
 | `logical_size_changed` | 逻辑文件大小发生变化 |
-| `relevant_file_no_longer_open` | 原相关文件已无打开的 FD |
+| `relevant_file_no_longer_open` | 原相关文件已无打开的 FD **且** 无内存映射 |
 | `new_relevant_file` | 挂载范围内出现新的已删打开日志/文件 |
+
+### 只关闭 FD、仍保留内存映射
+
+如果持有者只是关闭了 FD，但进程仍 `mmap` 着同一个已删文件，且持有者身份、文件大小和分配块都没变，则**不会**判定失效：
+
+- 该文件仍出现在 `files` / `current_estimate.files` 中，`holder_pids` 不变
+- 该进程标记为 `mapping_only: true`，并出现在 `mapping_only_holder_pids`
+- 若操作系统不允许 `stat` `/proc/<pid>/map_files`（无 `CAP_SYS_PTRACE`），无法从映射核实 `st_blocks`：
+  - 该文件不计入预计释放量（`allocation_known=false`，`not_counted_reasons` 含 `allocation_unverifiable`）
+  - 顶层 `estimated_reclaim_bytes` 为 `null`，并附带 `estimate_unavailable_reason` 与 `unverifiable_allocation_files` 说明
+  - 状态为 `unable_to_confirm`，`valid` 为 `null`，原估计保留且未被标记为 `stale`
+- 只要 `map_files` 可读，分配块数与文件大小仍可照常核对，估计继续有效
+
+名单外进程即使只剩内存映射，也会出现在 `outside_holders`（带 `mapping_only: true`、`mapping_count`、`mapped_ranges`）中；对应文件不计入预计释放量。
 
 失效后记录会变为：
 
@@ -153,10 +176,12 @@ curl -sS -X POST \
 扫描过程中如果出现以下情况，服务不会给出“看起来精确”的释放量：
 
 - 无法列出 `/proc`
-- 某些 PID 在扫描期间消失，不能排除它曾持有相关 FD
+- 某些 PID 在扫描期间消失，不能排除它曾持有相关 FD 或映射
 - 无权读取某些 `/proc/<pid>/fd` 或对 FD 执行 `stat`
+- 无权读取某些 `/proc/<pid>/maps`，或映射条目因大小上限被截断
 - 无法读取目标 PID 的启动时间，不能可靠识别 PID 复用
 - 同一文件在一次扫描中读到不一致的分配块数
+- 文件当前只剩内存映射，且 `/proc/<pid>/map_files` 不可访问，无法核实分配块数
 
 此时响应为：
 
@@ -175,7 +200,7 @@ curl -sS -X POST \
 }
 ```
 
-容器以 root 运行并在 compose 中加入 `CAP_SYS_PTRACE`，正常演示中可以完整检查同容器进程。
+容器以 root 运行并在 compose 中加入 `CAP_SYS_PTRACE`，正常演示中可以完整检查同容器进程，包括读取 `/proc/<pid>/map_files` 核对映射文件的分配块数。若去掉该能力，仅剩映射的持有者仍会被列出，但当前释放量会返回空值并说明无法核实 `st_blocks`。
 
 ## 手工失效演示
 
@@ -218,6 +243,10 @@ allocated_bytes = st_blocks × 512
 ```
 
 服务不使用 `st_size` 作为回收估计，因为稀疏文件或预分配文件的逻辑大小与实际占用可能不同。设备号和 inode 组成 `file_key`，两个演示进程持有同一个 inode，因此 64 MiB 演示文件只会被计算一次。
+
+内存映射同样按设备号 + inode 归并。`/proc/<pid>/maps` 本身不含分配块数，只有 root + `CAP_SYS_PTRACE` 才能 `stat` 其 `map_files` 链接；拿不到时服务宁可返回空值并说明原因，也不会用映射长度冒充 `st_blocks`。
+
+新评估只通过“当前有打开 FD 的已删常规文件”发现候选日志，避免把共享库、数据库段等所有已删映射都纳入；随后再把同一 inode 的映射持有者合并进来。复查则以原评估的文件键为追踪起点，所以 FD 全关、仅剩映射的原文件仍会被列出和核对。
 
 默认评估所填挂载点/目录范围内所有“已删除但仍打开的常规文件”，并为每个文件返回 `log_like` 标记；如果值班员希望只保留文件名/路径像日志的结果，可在请求中加入 `"log_only": true`。套接字、管道、目录等非 `S_ISREG` 对象不会计入。
 

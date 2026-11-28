@@ -32,7 +32,7 @@ HTML_PAGE = """<!doctype html>
 </head>
 <body>
   <h1>Linux 已删日志磁盘回收评估</h1>
-  <div class="muted">只读扫描 <code>/proc/&lt;pid&gt;/fd</code>；评估和复查不会停止进程。释放量按 <code>st_blocks × 512</code> 计算，同一 device:inode 只计一次。</div>
+  <div class="muted">只读扫描 <code>/proc/&lt;pid&gt;/fd</code> 与 <code>/proc/&lt;pid&gt;/maps</code>；评估和复查不会停止进程。释放量按 <code>st_blocks × 512</code> 计算，同一 device:inode 只计一次；仅有内存映射的持有者也视为持有者。</div>
 
   <div class="card">
     <label for="mountpoint">挂载点</label>
@@ -156,6 +156,7 @@ function renderRecheck(d) {
     <p>${d.message || ''}</p>
     <p>评估 ID：<code>${d.assessment_id}</code>；原预计释放量：<strong>${fmtBytes(d.original_estimate?.estimated_reclaim_bytes)}</strong></p>
     ${reasons.length ? `<ul>${reasons.map(x => `<li><code>${x.code}</code>${x.pid ? ` PID ${x.pid}` : ''}${x.display_path ? ` <code>${x.display_path}</code>` : ''} — ${x.message}</li>`).join('')}</ul>` : '<p>未发现变化。</p>'}
+    ${(d.current_estimate?.unverifiable_allocation_files || []).length ? `<p class="muted">无法核实分配块：${d.current_estimate.unverifiable_allocation_files.map(x => `<code>${x.display_path}</code>`).join('、')}</p>` : ''}
     <h3>当前扫描预计</h3><p>${fmtBytes(d.current_estimate?.estimated_reclaim_bytes)}</p>`;
   renderFiles(d.current_estimate?.files || d.original_estimate?.files || []);
 }
@@ -165,12 +166,13 @@ function renderFiles(files) {
   el.hidden = false;
   if (!files.length) { el.innerHTML = '<h2>文件</h2><p>没有匹配的已删常规日志/文件。</p>'; return; }
   el.innerHTML = `<h2>文件与持有者</h2><table><thead><tr>
-    <th>文件</th><th>分配块/字节</th><th>持有者 PID</th><th>名单外 PID</th><th>计入估计</th><th>原因</th>
+    <th>文件</th><th>分配块/字节</th><th>持有者 PID</th><th>仅映射持有者</th><th>名单外 PID</th><th>计入估计</th><th>原因</th>
   </tr></thead><tbody>
   ${files.map(f => `<tr>
     <td><code>${f.display_path}</code><br/><span class="muted">${f.file_key}</span></td>
-    <td>${f.allocated_blocks_512}<br/>${fmtBytes(f.allocated_bytes)}</td>
+    <td>${f.allocation_known === false ? '无法核实' : f.allocated_blocks_512}<br/>${fmtBytes(f.allocated_bytes)}</td>
     <td>${(f.holder_pids||[]).join(', ')}</td>
+    <td>${(f.mapping_only_holder_pids||[]).join(', ') || '—'}</td>
     <td>${(f.outside_restart_pids||[]).join(', ') || '—'}</td>
     <td>${f.counted_in_estimate ? '✅' : '❌'}</td>
     <td>${(f.not_counted_reasons||[]).join('<br/>') || '—'}</td>

@@ -17,7 +17,7 @@ from .ui import HTML_PAGE
 app = FastAPI(
     title="Linux Disk Reclamation Assessment API",
     description=(
-        "Assess disk space held by deleted but still-open regular log files. "
+        "Assess disk space held by deleted but still-open or memory-mapped regular log files. "
         "Scans /proc without signaling or stopping processes."
     ),
     version="1.0.0",
@@ -97,7 +97,8 @@ def root() -> dict[str, Any]:
         },
         "notes": [
             "Allocated bytes are st_blocks * 512, not logical st_size.",
-            "A device:inode is counted once even when multiple PIDs hold it.",
+            "A device:inode is counted once even when multiple PIDs or FDs and mappings hold it.",
+            "A process is a holder if it has an open FD or a memory mapping of the file.",
             "If all holders cannot be enumerated, status is unable_to_confirm.",
         ],
     }

@@ -1,4 +1,4 @@
-"""Linux /proc scanner for deleted regular files that are still open."""
+"""Linux /proc scanner for deleted regular files that are still open or mapped."""
 
 from __future__ import annotations
 
@@ -11,6 +11,160 @@ from dataclasses import dataclass
 from typing import Any
 
 DELETED_SUFFIX = " (deleted)"
+
+# Upper bound on retained holders for a single device:inode.  Normal log files
+# have one or a handful of holders; anything this large means a fork-heavy
+# process family and we must stop claiming a complete enumeration.
+MAX_HOLDERS_PER_FILE = 4096
+
+
+@dataclass(frozen=True)
+class MapEntry:
+    """One row of /proc/<pid>/maps."""
+
+    start: int
+    end: int
+    perms: str
+    dev_major: int
+    dev_minor: int
+    inode: int
+    path: str
+
+    @property
+    def deleted_path(self) -> str | None:
+        return parse_deleted_link(self.path) if self.path else None
+
+
+@dataclass
+class MapScan:
+    entries: list[MapEntry] | None
+    error_code: str | None = None
+    error_message: str | None = None
+    truncated: bool = False
+
+
+def unescape_maps_path(path: str) -> str:
+    """Undo the kernel's octal escaping of spaces/newlines in maps paths."""
+    path = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), path)
+    return path.replace("\\\\", "\\")
+
+
+def parse_maps(content: str) -> list[MapEntry]:
+    """Parse /proc/<pid>/maps rows; unparsable rows are simply skipped."""
+    entries: list[MapEntry] = []
+    for line in content.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) < 5:
+            continue
+        address, perms, _offset, dev_text, inode_text = parts[:5]
+        path = parts[5] if len(parts) > 5 else ""
+        if "-" not in address or ":" not in dev_text:
+            continue
+        try:
+            start_text, end_text = address.split("-", 1)
+            major_text, minor_text = dev_text.split(":", 1)
+            entries.append(
+                MapEntry(
+                    start=int(start_text, 16),
+                    end=int(end_text, 16),
+                    perms=perms,
+                    dev_major=int(major_text, 16),
+                    dev_minor=int(minor_text, 16),
+                    inode=int(inode_text),
+                    path=unescape_maps_path(path.strip()),
+                )
+            )
+        except ValueError:
+            continue
+    return entries
+
+
+def read_pid_maps(pid: int, proc_root: str = "/proc") -> MapScan:
+    """Read a process's memory mappings.
+
+    ``entries`` is shortened when the maps file was read up to the size cap.
+    """
+    maps_path = os.path.join(proc_root, str(pid), "maps")
+    try:
+        with open(maps_path, "r", encoding="utf-8", errors="replace") as handle:
+            # Read one byte past the cap so truncation is detectable.
+            content = handle.read(16 * 1024 * 1024 + 1)
+    except FileNotFoundError:
+        return MapScan(None, "pid_exited_during_scan", f"PID {pid} exited before its maps could be read")
+    except PermissionError as exc:
+        return MapScan(None, "permission_denied", f"permission denied reading {maps_path}: {exc}")
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return MapScan(None, "pid_exited_during_scan", f"PID {pid} exited before its maps could be read")
+        return MapScan(None, "maps_unreadable", f"cannot read {maps_path}: {exc}")
+
+    truncated = len(content) > 16 * 1024 * 1024
+    if truncated:
+        content = content[: 16 * 1024 * 1024]
+    return MapScan(parse_maps(content), truncated=truncated)
+
+
+def stat_mapping(
+    pid: int,
+    mapping: MapEntry,
+    proc_root: str = "/proc",
+) -> tuple[os.stat_result | None, str | None, str | None]:
+    """Stat a mapped range through /proc/<pid>/map_files when permitted.
+
+    ``maps`` itself carries no file size or block allocation.  Root with
+    CAP_SYS_PTRACE can resolve the magic link; without it the kernel returns
+    EACCES/EPERM.  This is best-effort: callers only treat the failure as
+    material when no other reference revealed the allocation.
+    """
+    path = os.path.join(
+        proc_root, str(pid), "map_files", f"{mapping.start:x}-{mapping.end:x}"
+    )
+    try:
+        result = os.stat(path)
+    except FileNotFoundError:
+        return None, "mapping_stat_unavailable", f"mapping {path} disappeared during scan"
+    except PermissionError as exc:
+        return None, "permission_denied", f"permission denied statting mapping {path}: {exc}"
+    except OSError as exc:
+        return None, "mapping_stat_unavailable", f"cannot stat mapping {path}: {exc}"
+    if not stat.S_ISREG(result.st_mode):
+        return None, "mapping_not_regular", f"mapping {path} is not a regular file"
+    return result, None, None
+
+
+def pid_has_user_address_space(pid: int, proc_root: str = "/proc") -> bool | None:
+    """True for tasks with an mm (user threads), False for kernel threads.
+
+    Kernel threads have no address space and no /proc/<pid>/maps content; an
+    unreadable maps file for them is not an enumeration gap.  ``None`` means
+    the status file could not be read, so the caller must stay conservative.
+    """
+    status_path = os.path.join(proc_root, str(pid), "status")
+    try:
+        with open(status_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("VmSize:"):
+                    return True
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    return False
+
+
+def holder_identity_signature(
+    boot_id: str | None,
+    pid: int,
+    start_time_ticks: int | None,
+) -> str | None:
+    """Stable identity of a holder process.
+
+    Intentionally independent of ``comm``: a thread renaming itself changes the
+    short command name without replacing the process.
+    """
+    if start_time_ticks is None:
+        return None
+    return f"{boot_id or 'unknown-boot'}:{pid}:{start_time_ticks}"
 
 
 class ProcfsUnavailable(RuntimeError):
@@ -216,6 +370,11 @@ def _finalize_file(raw: dict[str, Any]) -> dict[str, Any]:
     for pid in sorted(holder_map):
         holder = holder_map[pid]
         holder["fds"].sort(key=lambda item: item["fd"])
+        holder["mappings"].sort(key=lambda item: (item["start"], item["end"]))
+        holder["has_open_fd"] = bool(holder["fds"])
+        holder["has_mapping"] = bool(holder["mappings"])
+        holder["mapping_only"] = holder["has_mapping"] and not holder["has_open_fd"]
+        holder["reference_count"] = len(holder["fds"]) + len(holder["mappings"])
         holders.append(holder)
 
     raw["holders"] = holders
@@ -230,7 +389,113 @@ def _finalize_file(raw: dict[str, Any]) -> dict[str, Any]:
         for holder in holders
     }
     raw["holder_count"] = len(holders)
+    raw["open_fd_holder_count"] = sum(1 for holder in holders if holder["has_open_fd"])
+    raw["mapping_only_holder_count"] = sum(1 for holder in holders if holder["has_mapping"] and not holder["has_open_fd"])
+    raw["open_fd_observed"] = raw["open_fd_holder_count"] > 0
+    raw["mapped_observed"] = any(holder["has_mapping"] for holder in holders)
     return raw
+
+
+def _record_holder_reference(
+    files_by_key: dict[str, dict[str, Any]],
+    device: int,
+    inode: int,
+    *,
+    holder: PidIdentity,
+    display_path: str,
+    deleted_link_target: str,
+    match_basis: str,
+    is_log: bool,
+    allocated_blocks: int | None,
+    logical_size_bytes: int | None,
+    nlink: int | None,
+    block_size: int | None,
+    fd_number: int | None = None,
+    fd_path: str | None = None,
+    mapping: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Merge one FD or mapping reference into the device:inode record.
+
+    A process is recorded once per file even when it holds several FDs and
+    several mappings.  Returns ``None`` when the holder map is already over its
+    guard limit (the caller treats that as an incomplete scan).
+
+    ``discovered_via`` records what first revealed the file in this scan:
+    ``open_fd`` or ``memory_mapping``.
+    """
+    key = f"{device}:{inode}"
+    block_values = [] if allocated_blocks is None else [allocated_blocks]
+
+    if key not in files_by_key:
+        via = "open_fd" if fd_number is not None else "memory_mapping"
+        files_by_key[key] = {
+            "file_key": key,
+            "device": device,
+            "inode": inode,
+            "display_path": display_path,
+            "deleted_link_target": deleted_link_target,
+            "match_basis": match_basis,
+            "deleted": True,
+            "regular_file": True,
+            "log_like": is_log,
+            "nlink": nlink,
+            "logical_size_bytes": logical_size_bytes,
+            "allocated_blocks_512": allocated_blocks,
+            "allocated_disk_blocks": allocated_blocks,
+            "block_unit_bytes": 512,
+            "allocated_bytes": None if allocated_blocks is None else allocated_blocks * 512,
+            "filesystem_preferred_block_size": block_size,
+            "allocation_consistent": True,
+            "allocation_known": allocated_blocks is not None,
+            "observed_allocated_blocks": block_values,
+            "open_fd_observed": fd_number is not None,
+            "mapped_observed": mapping is not None,
+            "discovered_via": via,
+            "_holder_map": {},
+        }
+
+    file_record = files_by_key[key]
+    if fd_number is not None:
+        file_record["open_fd_observed"] = True
+    if mapping is not None:
+        file_record["mapped_observed"] = True
+
+    if allocated_blocks is not None:
+        if file_record["allocated_blocks_512"] is None:
+            file_record["allocated_blocks_512"] = allocated_blocks
+            file_record["allocated_disk_blocks"] = allocated_blocks
+            file_record["allocated_bytes"] = allocated_blocks * 512
+            file_record["allocation_known"] = True
+            file_record["observed_allocated_blocks"] = [allocated_blocks]
+        elif allocated_blocks not in file_record["observed_allocated_blocks"]:
+            file_record["observed_allocated_blocks"].append(allocated_blocks)
+            file_record["allocation_consistent"] = False
+    if file_record["logical_size_bytes"] is None and logical_size_bytes is not None:
+        file_record["logical_size_bytes"] = logical_size_bytes
+    if file_record["nlink"] is None and nlink is not None:
+        file_record["nlink"] = nlink
+
+    holder_map: dict[int, dict[str, Any]] = file_record["_holder_map"]
+    if holder.pid not in holder_map:
+        if len(holder_map) >= MAX_HOLDERS_PER_FILE:
+            return None
+        holder_map[holder.pid] = {
+            "pid": holder.pid,
+            "comm": holder.comm,
+            "start_time_ticks": holder.start_time_ticks,
+            "boot_id": holder.boot_id,
+            "identity_signature": holder_identity_signature(
+                holder.boot_id, holder.pid, holder.start_time_ticks
+            ),
+            "fds": [],
+            "mappings": [],
+        }
+    holder_record = holder_map[holder.pid]
+    if fd_number is not None:
+        holder_record["fds"].append({"fd": fd_number, "fd_path": fd_path})
+    if mapping is not None:
+        holder_record["mappings"].append(dict(mapping))
+    return file_record
 
 
 def _scan_once(
@@ -238,18 +503,27 @@ def _scan_once(
     proc_root: str = "/proc",
     *,
     only_logs: bool = False,
+    tracked_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Enumerate deleted regular files still referenced by /proc/<pid>/fd.
+    Enumerate deleted regular files still referenced by /proc/<pid>/fd, and
+    every process that still references those same device:inode pairs through a
+    memory mapping in /proc/<pid>/maps.
 
-    ``complete`` is false if any process or FD cannot be inspected enough to
-    prove that all holders were found.  Callers must treat that as "unable to
-    confirm" rather than as a zero-holder result.
+    ``tracked_keys`` carries device:inode keys from an earlier assessment; a
+    recheck uses it so a file that has lost its last open FD but is still
+    mapped remains visible.  New assessments leave it empty and discover
+    candidate logs from open FDs only.
+
+    ``complete`` is false if any process, FD, or mapping cannot be inspected
+    enough to prove that all holders were found.  Callers must treat that as
+    "unable to confirm" rather than as a zero-holder result.
     """
     target_path = os.path.realpath(os.path.abspath(os.path.expanduser(mountpoint)))
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     files_by_key: dict[str, dict[str, Any]] = {}
+    tracked_key_set = set(tracked_keys or ())
     complete = True
 
     try:
@@ -288,6 +562,12 @@ def _scan_once(
             "warnings": [],
         }
 
+    # Pass 1: open descriptors.  For a fresh assessment this is the discovery
+    # source: candidate logs are deleted regular files that some process still
+    # holds open.  Tracked keys additionally keep a recheck's original files in
+    # scope even if every FD has since been closed.
+    pid_states: list[dict[str, Any]] = []
+
     for pid in pids:
         identity = read_pid_identity(pid, proc_root, boot_id)
         if not identity.exists:
@@ -296,15 +576,16 @@ def _scan_once(
                 _error(
                     "pid",
                     "pid_exited_during_scan",
-                    f"PID {pid} disappeared while scanning; its FDs cannot be ruled out",
+                    f"PID {pid} disappeared while scanning; its files cannot be ruled out",
                     pid=pid,
                 )
             )
             continue
 
         if identity.state in {"Z", "X", "x"}:
-            # The task is dead/zombie and kernel has already closed its FDs.
-            # /proc/<pid> may remain only because its parent has not waited.
+            # The task is dead/zombie and kernel has already closed its FDs and
+            # torn down its address space.  /proc/<pid> may remain only because
+            # its parent has not waited.
             continue
 
         if identity.error_code:
@@ -318,21 +599,44 @@ def _scan_once(
                 )
             )
 
+        # Kernel threads have no user address space and expose no fd/maps
+        # content.  Their absence is structural, not an enumeration gap.
+        has_address_space = pid_has_user_address_space(pid, proc_root)
+        if has_address_space is False:
+            continue
+
+        # Record the PID before either pass so a partial FD-scan failure does
+        # not also hide its memory mappings from pass 2.
+        pid_states.append({"pid": pid, "identity": identity, "has_address_space": has_address_space})
+
         fd_dir = os.path.join(proc_root, str(pid), "fd")
         try:
             with os.scandir(fd_dir) as scanner:
                 fd_entries = list(scanner)
         except FileNotFoundError:
+            if read_pid_identity(pid, proc_root, boot_id).is_terminated:
+                complete = False
+                errors.append(
+                    _error(
+                        "pid",
+                        "pid_exited_during_scan",
+                        f"PID {pid} exited before its FD directory was scanned",
+                        pid=pid,
+                    )
+                )
+                continue
+            # The task is alive but its fd directory is momentarily absent.
+            # Mappings may still be readable, so keep going conservatively.
             complete = False
             errors.append(
                 _error(
-                    "pid",
-                    "pid_exited_during_scan",
-                    f"PID {pid} exited before its FD directory was scanned",
+                    "fd_dir",
+                    "fd_directory_unreadable",
+                    f"FD directory {fd_dir} is missing for a live PID; FDs cannot be ruled out",
                     pid=pid,
                 )
             )
-            continue
+            fd_entries = []
         except PermissionError as exc:
             complete = False
             errors.append(
@@ -343,13 +647,13 @@ def _scan_once(
                     pid=pid,
                 )
             )
-            continue
+            fd_entries = []
         except OSError as exc:
             complete = False
             errors.append(
                 _error("fd_dir", "fd_directory_unreadable", f"cannot scan {fd_dir}: {exc}", pid=pid)
             )
-            continue
+            fd_entries = []
 
         for entry in fd_entries:
             try:
@@ -436,64 +740,163 @@ def _scan_once(
                 continue
 
             key = f"{fd_stat.st_dev}:{fd_stat.st_ino}"
-            allocated_blocks = int(fd_stat.st_blocks)
-            allocated_bytes = allocated_blocks * 512
 
-            if key not in files_by_key:
-                files_by_key[key] = {
-                    "file_key": key,
-                    "device": fd_stat.st_dev,
-                    "inode": fd_stat.st_ino,
-                    "display_path": original_abs,
-                    "deleted_link_target": link_target,
-                    "match_basis": match_basis,
-                    "deleted": True,
-                    "regular_file": True,
-                    "log_like": is_log,
-                    "nlink": fd_stat.st_nlink,
-                    "logical_size_bytes": int(fd_stat.st_size),
-                    "allocated_blocks_512": allocated_blocks,
-                    "allocated_disk_blocks": allocated_blocks,
-                    "block_unit_bytes": 512,
-                    "allocated_bytes": allocated_bytes,
-                    "filesystem_preferred_block_size": fd_stat.st_blksize,
-                    "allocation_consistent": True,
-                    "observed_allocated_blocks": [allocated_blocks],
-                    "_holder_map": {},
-                }
-
-            file_record = files_by_key[key]
-            if allocated_blocks not in file_record["observed_allocated_blocks"]:
-                file_record["observed_allocated_blocks"].append(allocated_blocks)
-                file_record["allocation_consistent"] = False
+            file_record = _record_holder_reference(
+                files_by_key,
+                fd_stat.st_dev,
+                fd_stat.st_ino,
+                holder=identity,
+                display_path=original_abs,
+                deleted_link_target=link_target,
+                match_basis=match_basis,
+                is_log=is_log,
+                allocated_blocks=int(fd_stat.st_blocks),
+                logical_size_bytes=int(fd_stat.st_size),
+                nlink=int(fd_stat.st_nlink),
+                block_size=fd_stat.st_blksize,
+                fd_number=fd,
+                fd_path=entry.path,
+            )
+            if file_record is None:
+                complete = False
+                errors.append(
+                    _error(
+                        "file",
+                        "holder_limit_exceeded",
+                        (
+                            f"more than {MAX_HOLDERS_PER_FILE} holder processes reference "
+                            f"device:inode {fd_stat.st_dev}:{fd_stat.st_ino}; enumeration is incomplete"
+                        ),
+                        pid=pid,
+                        fd=fd,
+                    )
+                )
+            elif not file_record["allocation_consistent"]:
                 complete = False
                 warnings.append(
                     _error(
                         "file",
                         "allocation_changed_during_scan",
                         (
-                            f"allocation for {key} differed between FDs: "
+                            f"allocation for {file_record['file_key']} differed between references: "
                             f"{file_record['observed_allocated_blocks']}"
                         ),
                     )
                 )
 
-            holder_map: dict[int, dict[str, Any]] = file_record["_holder_map"]
-            if pid not in holder_map:
-                holder_map[pid] = {
-                    "pid": pid,
-                    "comm": identity.comm,
-                    "start_time_ticks": identity.start_time_ticks,
-                    "boot_id": identity.boot_id,
-                    "identity_signature": identity.identity_signature,
-                    "fds": [],
-                }
-            holder_map[pid]["fds"].append(
-                {
-                    "fd": fd,
-                    "fd_path": entry.path,
-                }
+    # Pass 2: memory mappings.  A deleted log whose last FD was closed can
+    # still hold its blocks through mmap(), so every PID is inspected and any
+    # mapping of an already discovered or tracked inode is attached to that
+    # file.  A process is one holder even when it has both FDs and mappings.
+    for state in pid_states:
+        pid = state["pid"]
+        identity: PidIdentity = state["identity"]
+        map_scan = read_pid_maps(pid, proc_root)
+        if map_scan.entries is None and state.get("has_address_space") is False:
+            # Kernel thread: no user mappings to enumerate by definition.
+            map_scan.entries = []
+        if map_scan.entries is None:
+            complete = False
+            errors.append(
+                _error(
+                    "maps",
+                    map_scan.error_code or "maps_unreadable",
+                    map_scan.error_message or f"cannot read mappings for PID {pid}",
+                    pid=pid,
+                )
             )
+            continue
+        if map_scan.truncated:
+            complete = False
+            errors.append(
+                _error(
+                    "maps",
+                    "maps_truncated",
+                    f"mappings for PID {pid} exceeded the read limit; mapped files cannot be fully enumerated",
+                    pid=pid,
+                )
+            )
+
+        for mapping in map_scan.entries:
+            original_path = mapping.deleted_path
+            if original_path is None:
+                continue
+            original_abs = os.path.normpath(os.path.abspath(original_path))
+            inside_path = is_within(original_abs, target_path)
+            mapping_device = os.makedev(mapping.dev_major, mapping.dev_minor)
+            same_device = mapping_device == mount_stat.st_dev
+
+            if is_mountpoint:
+                matches = inside_path or same_device
+                match_basis = "path_prefix" if inside_path else "mount_device"
+            else:
+                matches = inside_path
+                match_basis = "path_prefix"
+
+            if not matches:
+                continue
+
+            is_log = looks_like_log(original_abs, target_path)
+            if only_logs and not is_log:
+                continue
+
+            key = f"{mapping_device}:{mapping.inode}"
+            if key not in files_by_key and key not in tracked_key_set:
+                # Do not widen a new assessment to every deleted mapped file
+                # (shared libraries, database segments, ...).  Only files found
+                # through an open FD, or previously assessed, are tracked.
+                continue
+
+            existing = files_by_key.get(key)
+            mapping_stat = None
+            mapping_stat_error: tuple[str, str] | None = None
+            if existing is None or existing.get("allocated_blocks_512") is None:
+                # maps gives no allocation; map_files is the only way to learn
+                # st_blocks for a mapping-only reference.
+                mapping_stat, err_code, err_message = stat_mapping(pid, mapping, proc_root)
+                if mapping_stat is None and err_code is not None and err_message is not None:
+                    mapping_stat_error = (err_code, err_message)
+
+            if mapping_stat is not None:
+                allocated_blocks: int | None = int(mapping_stat.st_blocks)
+                logical_size_bytes: int | None = int(mapping_stat.st_size)
+                nlink: int | None = int(mapping_stat.st_nlink)
+                block_size: int | None = mapping_stat.st_blksize
+            else:
+                allocated_blocks = None
+                logical_size_bytes = None
+                nlink = None
+                block_size = None
+
+            file_record = _record_holder_reference(
+                files_by_key,
+                mapping_device,
+                mapping.inode,
+                holder=identity,
+                display_path=original_abs,
+                deleted_link_target=original_abs + DELETED_SUFFIX,
+                match_basis=match_basis,
+                is_log=is_log,
+                allocated_blocks=allocated_blocks,
+                logical_size_bytes=logical_size_bytes,
+                nlink=nlink,
+                block_size=block_size,
+                mapping={
+                    "start": mapping.start,
+                    "end": mapping.end,
+                    "perms": mapping.perms,
+                    "length_bytes": mapping.end - mapping.start,
+                },
+            )
+            if file_record is not None and mapping_stat_error is not None:
+                if not file_record["allocation_known"]:
+                    file_record.setdefault("allocation_unverifiable_reasons", []).append(
+                        {
+                            "code": mapping_stat_error[0],
+                            "pid": pid,
+                            "message": mapping_stat_error[1],
+                        }
+                    )
 
     files = [_finalize_file(record) for _, record in sorted(files_by_key.items())]
 
@@ -530,6 +933,7 @@ def scan_deleted_regular_files(
     proc_root: str = "/proc",
     *,
     only_logs: bool = False,
+    tracked_keys: set[str] | None = None,
     max_attempts: int = 3,
 ) -> dict[str, Any]:
     """Scan with short retries when unrelated processes exit during traversal.
@@ -542,7 +946,9 @@ def scan_deleted_regular_files(
     last_result: dict[str, Any] | None = None
 
     for attempt in range(1, attempts + 1):
-        result = _scan_once(mountpoint, proc_root, only_logs=only_logs)
+        result = _scan_once(
+            mountpoint, proc_root, only_logs=only_logs, tracked_keys=tracked_keys
+        )
         transient = any(error.get("code") == "pid_exited_during_scan" for error in result.get("errors", []))
         if not transient or attempt == attempts:
             if transient and attempt == attempts:
