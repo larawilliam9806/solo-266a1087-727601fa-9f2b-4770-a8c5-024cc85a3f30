@@ -1,0 +1,38 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-disk-reclamation-api:latest
+    container_name: disk-reclamation-assessment
+    init: true
+    # Reading other container processes' /proc/<pid>/fd metadata is more
+    # reliable with PTRACE permission. The API only reads procfs; it never
+    # signals, stops, or restarts the demo processes.
+    cap_add:
+      - SYS_PTRACE
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    environment:
+      PROC_ROOT: /proc
+      ENABLE_CHILD_REAPER: "true"
+      ENABLE_BACKGROUND_WATCHER: "true"
+      WATCH_INTERVAL_SECONDS: "2"
+      DEMO_MOUNTPOINT: /var/log/demo
+      DEMO_LOG_PATH: /var/log/demo/shared-deleted.log
+      DEMO_SIZE_MB: "64"
+    volumes:
+      - demo-logs:/var/log/demo
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2); raise SystemExit(0 if r.status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  demo-logs:
